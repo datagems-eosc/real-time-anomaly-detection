@@ -425,6 +425,22 @@ class StreamingCollector:
                 time.sleep(1)
 
 
+def get_pg_url_from_env():
+    """
+    Build PostgreSQL connection URL from environment variables.
+    Used for K8s deployment with secrets (e.g., ap-explanation).
+    """
+    host = os.environ.get("POSTGRES_TIMESCALE_HOST")
+    port = os.environ.get("POSTGRES_TIMESCALE_PORT", "5432")
+    user = os.environ.get("POSTGRES_USER")
+    pwd = os.environ.get("POSTGRES_PASSWORD")
+    db_name = os.environ.get("POSTGRES_DB", "ds_weather_stream")
+    
+    if host and user and pwd:
+        return f"postgresql://{user}:{pwd}@{host}:{port}/{db_name}"
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description='Streaming Weather Collector (SQLite/PostgreSQL)')
     parser.add_argument('--database', type=str, help='SQLite file path (default: weather_stream.db)')
@@ -434,12 +450,21 @@ def main():
     
     args = parser.parse_args()
     
+    # Try to get pg_url from environment if not provided via CLI
+    if not args.pg_url:
+        env_pg_url = get_pg_url_from_env()
+        if env_pg_url:
+            args.pg_url = env_pg_url
+            print("📦 Using PostgreSQL URL from environment variables")
+    
     # DB Factory
     if args.pg_url:
         if not PG_AVAILABLE:
             print("Error: psycopg2 not installed. Cannot use PostgreSQL.")
             sys.exit(1)
-        print(f"🔌 Mode: PostgreSQL/TimescaleDB ({args.pg_url})")
+        # Mask password in log output
+        safe_url = args.pg_url.split('@')[-1] if '@' in args.pg_url else args.pg_url
+        print(f"🔌 Mode: PostgreSQL/TimescaleDB (@{safe_url})")
         db = PostgresDatabase(args.pg_url)
     else:
         db_path = args.database or 'weather_stream.db'

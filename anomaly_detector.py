@@ -16,7 +16,23 @@ import argparse
 import json
 import warnings
 import sys
+import math
+import os
 warnings.filterwarnings('ignore')
+
+# Optional: TSB-UAD dependencies for advanced subsequence detection
+try:
+    import stumpy
+    STUMPY_AVAILABLE = True
+except ImportError:
+    STUMPY_AVAILABLE = False
+
+try:
+    from statsmodels.tsa.stattools import acf
+    from scipy.signal import argrelextrema
+    STATSMODELS_AVAILABLE = True
+except ImportError:
+    STATSMODELS_AVAILABLE = False
 
 # Check for PostgreSQL support
 try:
@@ -34,6 +50,15 @@ class DataLoader:
     def close(self): raise NotImplementedError
 
 
+def parse_time(time_str: str) -> datetime:
+    """Parse time string, supporting 'NOW' as current time."""
+    if time_str is None:
+        return None
+    if isinstance(time_str, str) and time_str.upper() == 'NOW':
+        return datetime.now()
+    return pd.to_datetime(time_str)
+
+
 class SQLiteLoader(DataLoader):
     """Loads data from SQLite."""
     def __init__(self, db_path: str):
@@ -41,9 +66,9 @@ class SQLiteLoader(DataLoader):
     
     def get_window_data(self, station_id: str, start_time: str = None, end_time: str = None, window_hours: int = None) -> pd.DataFrame:
         if start_time and end_time:
-            start_dt, end_dt = pd.to_datetime(start_time), pd.to_datetime(end_time)
+            start_dt, end_dt = parse_time(start_time), parse_time(end_time)
         elif end_time and window_hours:
-            end_dt = pd.to_datetime(end_time)
+            end_dt = parse_time(end_time)
             start_dt = end_dt - timedelta(hours=window_hours)
         else: raise ValueError("Must specify time range")
         
@@ -81,9 +106,9 @@ class PostgresLoader(DataLoader):
     
     def get_window_data(self, station_id: str, start_time: str = None, end_time: str = None, window_hours: int = None) -> pd.DataFrame:
         if start_time and end_time:
-            start_dt, end_dt = pd.to_datetime(start_time), pd.to_datetime(end_time)
+            start_dt, end_dt = parse_time(start_time), parse_time(end_time)
         elif end_time and window_hours:
-            end_dt = pd.to_datetime(end_time)
+            end_dt = parse_time(end_time)
             start_dt = end_dt - timedelta(hours=window_hours)
         else: raise ValueError("Must specify time range")
         
@@ -111,8 +136,11 @@ class PostgresLoader(DataLoader):
 # Copying them back to ensure file integrity.
 
 class StatisticalDetector:
+    """Statistical methods for point anomaly detection."""
+    
     @staticmethod
     def detect_3sigma(values: np.ndarray, threshold: float = 3.0) -> Tuple[np.ndarray, Dict]:
+        """3-Sigma rule: anomaly = |x - μ| > 3σ. Best for normally distributed data."""
         if len(values) < 3: return np.zeros(len(values), dtype=bool), {}
         mean, std = np.mean(values), np.std(values)
         if std == 0: return np.zeros(len(values), dtype=bool), {'mean': mean, 'std': 0, 'is_constant': True}
@@ -120,26 +148,8 @@ class StatisticalDetector:
         return (values > upper) | (values < lower), {'mean': mean, 'std': std, 'upper_bound': upper, 'lower_bound': lower}
 
     @staticmethod
-    def detect_iqr(values: np.ndarray, k: float = 1.5) -> Tuple[np.ndarray, Dict]:
-        if len(values) < 4: return np.zeros(len(values), dtype=bool), {}
-        q1, q3 = np.percentile(values, [25, 75])
-        iqr = q3 - q1
-        if iqr == 0: return np.zeros(len(values), dtype=bool), {'iqr': 0, 'median': np.median(values), 'is_constant': True}
-        lower, upper = q1 - k * iqr, q3 + k * iqr
-        return (values < lower) | (values > upper), {'q1': q1, 'q3': q3, 'iqr': iqr, 'median': np.median(values), 'lower_bound': lower, 'upper_bound': upper}
-
-    @staticmethod
-    def detect_mad(values: np.ndarray, threshold: float = 3.5) -> Tuple[np.ndarray, Dict]:
-        if len(values) < 3: return np.zeros(len(values), dtype=bool), {}
-        median = np.median(values)
-        mad = np.median(np.abs(values - median))
-        if mad == 0: mad = np.mean(np.abs(values - median)) # Fallback
-        if mad == 0: return np.zeros(len(values), dtype=bool), {'median': median, 'mad': 0, 'is_constant': True}
-        mad_scaled = 1.4826 * mad
-        return (np.abs(values - median) / mad_scaled) > threshold, {'median': median, 'mad': mad, 'mad_scaled': mad_scaled, 'threshold': threshold, 'std': mad_scaled}
-
-    @staticmethod
     def detect_zscore(values: np.ndarray, threshold: float = 3.0) -> Tuple[np.ndarray, Dict]:
+        """Modified Z-Score using MAD. More robust to outliers than 3-sigma."""
         if len(values) < 3: return np.zeros(len(values), dtype=bool), {}
         median = np.median(values)
         mad = np.median(np.abs(values - median))
@@ -147,22 +157,13 @@ class StatisticalDetector:
         scores = 0.6745 * (values - median) / mad
         return np.abs(scores) > threshold, {'median': median, 'mad': mad, 'threshold': threshold, 'std': mad * 1.4826}
 
-    @staticmethod
-    def detect_percentile(values: np.ndarray, lower: float = 1, upper: float = 99) -> Tuple[np.ndarray, Dict]:
-        if len(values) < 10: return np.zeros(len(values), dtype=bool), {}
-        lb, ub = np.percentile(values, [lower, upper])
-        return (values < lb) | (values > ub), {'lower_bound': lb, 'upper_bound': ub, 'median': np.median(values)}
-
-    @staticmethod
-    def detect_sudden_change(values: np.ndarray, max_change: float) -> np.ndarray:
-        if len(values) < 2: return np.zeros(len(values), dtype=bool)
-        anomalies = np.zeros(len(values), dtype=bool)
-        anomalies[1:] = np.abs(np.diff(values)) > max_change
-        return anomalies
 
 class TimeSeriesDetector:
+    """Time series methods for point anomaly detection."""
+    
     @staticmethod
     def detect_arima_residuals(values: np.ndarray, threshold: float = 3.0) -> Tuple[np.ndarray, Dict]:
+        """ARIMA residual analysis. Best for data with temporal trends."""
         try:
             from statsmodels.tsa.arima.model import ARIMA
             if len(values) < 20: return np.zeros(len(values), dtype=bool), {'error': 'insufficient data'}
@@ -173,44 +174,230 @@ class TimeSeriesDetector:
             return np.abs(resid) > threshold * std, {'mean_residual': float(np.mean(resid)), 'std_residual': float(std)}
         except Exception as e: return np.zeros(len(values), dtype=bool), {'error': str(e)}
 
-    @staticmethod
-    def detect_stl_residuals(values: np.ndarray, period: int = 6, threshold: float = 3.0) -> Tuple[np.ndarray, Dict]:
-        try:
-            from statsmodels.tsa.seasonal import STL
-            if len(values) < 2 * period: return np.zeros(len(values), dtype=bool), {'error': 'insufficient data'}
-            res = STL(values, period=period, robust=True).fit()
-            resid = res.resid
-            median, mad = np.median(resid), np.median(np.abs(resid - np.median(resid)))
-            if mad == 0: return np.zeros(len(values), dtype=bool), {}
-            return np.abs(resid - median) > threshold * (1.4826 * mad), {'median_residual': float(median)}
-        except Exception as e: return np.zeros(len(values), dtype=bool), {'error': str(e)}
 
 class MLDetector:
+    """Machine learning methods for point anomaly detection."""
+    
     @staticmethod
     def detect_isolation_forest(values: np.ndarray, contamination: float = 0.1) -> Tuple[np.ndarray, Dict]:
+        """Isolation Forest. Best for multivariate data and large datasets."""
         try:
             from sklearn.ensemble import IsolationForest
             if len(values) < 10: return np.zeros(len(values), dtype=bool), {}
             return IsolationForest(contamination=contamination, random_state=42).fit_predict(values.reshape(-1, 1)) == -1, {'contamination': contamination}
         except ImportError: return np.zeros(len(values), dtype=bool), {'error': 'sklearn missing'}
-
-    @staticmethod
-    def detect_lof(values: np.ndarray, contamination: float = 0.1) -> Tuple[np.ndarray, Dict]:
-        try:
-            from sklearn.neighbors import LocalOutlierFactor
-            if len(values) < 10: return np.zeros(len(values), dtype=bool), {}
-            return LocalOutlierFactor(contamination=contamination).fit_predict(values.reshape(-1, 1)) == -1, {'contamination': contamination}
         except ImportError: return np.zeros(len(values), dtype=bool), {'error': 'sklearn missing'}
 
+
+
+
+
+class SubsequenceDetector:
+    """
+    Subsequence Anomaly Detection using Matrix Profile and related methods.
+    Detects anomalous patterns/segments in time series, not just individual points.
+    Useful for detecting:
+    - Unusual weather patterns (e.g., sudden temperature drops lasting hours)
+    - Sensor drift/degradation over time windows
+    - Recurring anomalous events
+    """
+
     @staticmethod
-    def detect_one_class_svm(values: np.ndarray, contamination: float = 0.1) -> Tuple[np.ndarray, Dict]:
+    def find_optimal_window(data: np.ndarray, max_lag: int = 400) -> int:
+        """
+        Determine optimal subsequence length based on autocorrelation.
+        Similar to TSB-UAD's find_length function.
+        """
+        if not STATSMODELS_AVAILABLE:
+            return min(100, len(data) // 4)  # Default fallback
+        if len(data.shape) > 1 or len(data) < 20:
+            return min(100, len(data) // 4)
+        data_sample = data[:min(20000, len(data))]
+        base = 3
+        
         try:
-            from sklearn.svm import OneClassSVM
-            from sklearn.preprocessing import StandardScaler
-            if len(values) < 10: return np.zeros(len(values), dtype=bool), {}
-            X = StandardScaler().fit_transform(values.reshape(-1, 1))
-            return OneClassSVM(nu=contamination).fit_predict(X) == -1, {'contamination': contamination}
-        except ImportError: return np.zeros(len(values), dtype=bool), {'error': 'sklearn missing'}
+            auto_corr = acf(data_sample, nlags=min(max_lag, len(data_sample) // 2), fft=True)[base:]
+            local_max = argrelextrema(auto_corr, np.greater)[0]
+            
+            if len(local_max) == 0:
+                return min(100, len(data) // 4)
+            max_local_max = np.argmax([auto_corr[lcm] for lcm in local_max])
+            window = local_max[max_local_max] + base
+            
+            # Bounds check
+            if window < 3 or window > 300:
+                return min(100, len(data) // 4)
+            return window
+        except Exception:
+            return min(100, len(data) // 4)
+
+    @staticmethod
+    def detect_matrix_profile(values: np.ndarray, window: int = None, 
+                              threshold_percentile: float = 95) -> Tuple[np.ndarray, Dict]:
+        """
+        Detect subsequence anomalies using Matrix Profile.
+        Matrix Profile finds the nearest neighbor distance for each subsequence,
+        high values indicate anomalous (dissimilar) subsequences.
+        Parameters:
+        -----------
+        values: Time series data
+        window: Subsequence window length (auto-detected if None)
+        threshold_percentile: Percentile above which subsequences are anomalous
+        Returns:
+        --------
+        scores: Anomaly scores for each time point
+        info: Detection metadata
+        """
+        if not STUMPY_AVAILABLE:
+            return np.zeros(len(values)), {'error': 'stumpy not installed. Run: pip install stumpy'}
+        if len(values) < 20:
+            return np.zeros(len(values)), {'error': 'insufficient data for subsequence detection'}
+        
+        # Auto-detect window if not specified
+        if window is None:
+            window = SubsequenceDetector.find_optimal_window(values)
+        # Ensure window is valid
+        window = max(4, min(window, len(values) // 3))
+        try:
+            # Compute Matrix Profile
+            profile = stumpy.stump(values.astype(np.float64), m=window)
+            mp_scores = profile[:, 0].astype(np.float64)  # Matrix Profile distances
+            # Handle NaN/Inf
+            mp_scores = np.nan_to_num(mp_scores, nan=0, posinf=0, neginf=0)
+            # Normalize to [0, 1]
+            if mp_scores.max() > mp_scores.min():
+                mp_scores_norm = (mp_scores - mp_scores.min()) / (mp_scores.max() - mp_scores.min())
+            else:
+                mp_scores_norm = np.zeros_like(mp_scores)
+            # Pad scores to match original length
+            # Matrix Profile is shorter by (window-1) at the end
+            pad_front = (window - 1) // 2
+            pad_back = window - 1 - pad_front
+            scores_padded = np.concatenate([
+                np.full(pad_front, mp_scores_norm[0]),
+                mp_scores_norm,
+                np.full(pad_back, mp_scores_norm[-1])
+            ])
+            # Identify anomalous subsequences
+            threshold = np.percentile(mp_scores_norm, threshold_percentile)
+            anomaly_indices = np.where(mp_scores_norm > threshold)[0] + pad_front
+            # Find anomalous events (contiguous regions)
+            events = SubsequenceDetector._find_events(anomaly_indices, window)
+            return scores_padded, {
+                'method': 'matrix_profile',
+                'window': window,
+                'threshold': float(threshold),
+                'threshold_percentile': threshold_percentile,
+                'num_events': len(events),
+                'events': events,
+                'mean_score': float(np.mean(mp_scores_norm)),
+                'max_score': float(np.max(mp_scores_norm))
+            }
+        except Exception as e:
+            return np.zeros(len(values)), {'error': str(e)}
+    
+    
+    
+    @staticmethod
+    def detect_discord(values: np.ndarray, window: int = None, 
+                       top_k: int = 3) -> Tuple[List[Dict], Dict]:
+        """
+        Find top-k discords (most unusual subsequences) using Matrix Profile.
+        Discords are subsequences that are maximally different from all other
+        subsequences in the time series.
+        Returns:
+        --------
+        discords: List of discord events with start/end indices and scores
+        info: Detection metadata
+        """
+        if not STUMPY_AVAILABLE:
+            return [], {'error': 'stumpy not installed'}
+        
+        if len(values) < 20:
+            return [], {'error': 'insufficient data'}
+        
+        if window is None:
+            window = SubsequenceDetector.find_optimal_window(values)
+        window = max(4, min(window, len(values) // 3))
+        
+        try:
+            profile = stumpy.stump(values.astype(np.float64), m=window)
+            mp_scores = profile[:, 0].astype(np.float64)
+            mp_scores = np.nan_to_num(mp_scores, nan=0)
+            
+            # Find top-k discords (highest MP values)
+            # Exclude trivial matches by ensuring minimum distance between discords
+            discords = []
+            used_indices = set()
+            
+            sorted_indices = np.argsort(mp_scores)[::-1]  # Descending
+            
+            for idx in sorted_indices:
+                if len(discords) >= top_k:
+                    break
+                
+                # Check if too close to existing discord
+                too_close = False
+                for used_idx in used_indices:
+                    if abs(idx - used_idx) < window:
+                        too_close = True
+                        break
+                
+                if not too_close:
+                    discords.append({
+                        'start_idx': int(idx),
+                        'end_idx': int(idx + window),
+                        'score': float(mp_scores[idx]),
+                        'rank': len(discords) + 1
+                    })
+                    used_indices.add(idx)
+            
+            return discords, {
+                'method': 'discord_detection',
+                'window': window,
+                'top_k': top_k,
+                'found': len(discords)
+            }
+        except Exception as e:
+            return [], {'error': str(e)}
+    
+    
+    
+    @staticmethod
+    def _find_events(anomaly_indices: np.ndarray, min_gap: int = 1) -> List[Dict]:
+        """Convert anomaly indices to contiguous event ranges."""
+        if len(anomaly_indices) == 0:
+            return []
+        
+        events = []
+        start = anomaly_indices[0]
+        end = anomaly_indices[0]
+        for idx in anomaly_indices[1:]:
+            if idx - end <= min_gap:
+                end = idx
+            else:
+                events.append({'start_idx': int(start), 'end_idx': int(end), 'length': int(end - start + 1)})
+                start = idx
+                end = idx
+        events.append({'start_idx': int(start), 'end_idx': int(end), 'length': int(end - start + 1)})
+        return events
+    
+    
+    
+    @staticmethod
+    def sliding_window_features(values: np.ndarray, window: int) -> np.ndarray:
+        """
+        Convert 1D time series to 2D feature matrix using sliding windows.
+        Useful for ML-based subsequence anomaly detection.
+        """
+        if len(values) < window:
+            return np.array([])
+        n_windows = len(values) - window + 1
+        features = np.zeros((n_windows, window))
+        for i in range(n_windows):
+            features[i] = values[i:i + window]
+        return features
+
 
 class SpatialDetector:
     @staticmethod
@@ -414,7 +601,7 @@ class AnomalyDetector:
         if np.all(np.isnan(vals)): return None
         
         if self.temporal_method == 'arima': mask, stats = self.ts_detector.detect_arima_residuals(vals, 3.0)
-        elif self.temporal_method == 'mad': mask, stats = self.stat_detector.detect_mad(vals, 3.5)
+        elif self.temporal_method == 'zscore': mask, stats = self.stat_detector.detect_zscore(vals, 3.0)
         elif self.temporal_method == 'isolation_forest': mask, stats = self.ml_detector.detect_isolation_forest(vals)
         else: mask, stats = self.stat_detector.detect_3sigma(vals, config['threshold'])
         
@@ -430,10 +617,289 @@ class AnomalyDetector:
     def detect_all_stations(self):
         return [self.detect_station(row['station_id']) for _, row in self.loader.get_all_stations().iterrows()]
 
+    def detect_subsequence_anomalies(self, station_id: str, 
+                                      variables: List[str] = None,
+                                      window: int = None) -> Dict:
+        """
+        Detect subsequence (pattern) anomalies for a station.
+        
+        Unlike point anomaly detection which identifies individual outliers,
+        subsequence detection finds unusual patterns/segments in the time series.
+        Uses Matrix Profile to identify events where scores exceed the 95th percentile.
+        
+        Parameters:
+        -----------
+        station_id: Station to analyze
+        variables: List of variables to check (default: all)
+        window: Subsequence window length (auto-detected if None)
+        
+        Returns:
+        --------
+        Dict with subsequence anomaly events for each variable
+        """
+        df = self.loader.get_window_data(station_id, self.start_time, self.end_time, self.window_hours)
+        
+        if df.empty or len(df) < 20:
+            return {
+                'station_id': station_id,
+                'status': 'insufficient_data',
+                'message': 'Need at least 20 data points for subsequence detection',
+                'subsequence_anomalies': {}
+            }
+        
+        variables = variables or list(self.DETECTION_VARS.keys())
+        results = {
+            'station_id': station_id,
+            'window_start': str(df['time'].min()),
+            'window_end': str(df['time'].max()),
+            'data_count': len(df),
+            'subsequence_anomalies': {},
+            'has_subsequence_anomaly': False
+        }
+        
+        for var in variables:
+            if var not in df.columns:
+                continue
+            
+            vals = df[var].dropna().values
+            if len(vals) < 20:
+                continue
+            
+            # Get Matrix Profile scores and events
+            scores, mp_info = SubsequenceDetector.detect_matrix_profile(
+                vals, window=window, threshold_percentile=95
+            )
+            
+            if 'error' in mp_info:
+                continue
+            
+            times = df['time']
+            events = mp_info.get('events', [])
+            
+            # Add timestamps and duration to events
+            for event in events:
+                if event['start_idx'] < len(times):
+                    event['start_time'] = times.iloc[event['start_idx']].strftime('%Y-%m-%d %H:%M:%S')
+                if event['end_idx'] < len(times):
+                    event['end_time'] = times.iloc[min(event['end_idx'], len(times)-1)].strftime('%Y-%m-%d %H:%M:%S')
+                # Calculate duration in hours
+                if 'start_time' in event and 'end_time' in event:
+                    start = pd.to_datetime(event['start_time'])
+                    end = pd.to_datetime(event['end_time'])
+                    event['duration_hours'] = round((end - start).total_seconds() / 3600, 1)
+                event['severity'] = 'high' if event.get('length', 0) > 20 else 'medium'
+            
+            has_anomaly = len(events) > 0
+            
+            var_result = {
+                'variable': var,
+                'name': self.DETECTION_VARS.get(var, {}).get('name', var),
+                'window_length': mp_info.get('window'),
+                'threshold_percentile': 95,
+                'has_anomaly': has_anomaly,
+                'num_events': len(events),
+                'events': events
+            }
+            
+            results['subsequence_anomalies'][var] = var_result
+            
+            if has_anomaly:
+                results['has_subsequence_anomaly'] = True
+        
+        return results
+
+    def comprehensive_analysis(self, station_id: str, 
+                                include_subsequence: bool = True,
+                                subsequence_window: int = None) -> Dict:
+        """
+        Comprehensive anomaly analysis combining:
+        1. Point anomaly detection (individual outliers)
+        2. Subsequence anomaly detection (unusual patterns)
+        3. Spatial verification (if enabled)
+        
+        This is the main analysis entry point for the weather pilot.
+        
+        Parameters:
+        -----------
+        station_id: Station to analyze
+        include_subsequence: Whether to run subsequence detection
+        subsequence_window: Window for subsequence detection (auto if None)
+        
+        Returns:
+        --------
+        Dict with comprehensive analysis results
+        """
+        df = self.loader.get_window_data(station_id, self.start_time, self.end_time, self.window_hours)
+        
+        if df.empty:
+            return {
+                'station_id': station_id,
+                'status': 'no_data',
+                'analysis_type': 'comprehensive',
+                'point_anomalies': {},
+                'subsequence_anomalies': {},
+                'summary': {'total_point_anomalies': 0, 'total_subsequence_events': 0}
+            }
+        
+        result = {
+            'station_id': station_id,
+            'analysis_type': 'comprehensive',
+            'window_start': str(df['time'].min()),
+            'window_end': str(df['time'].max()),
+            'data_count': len(df),
+            'timestamp': datetime.now().isoformat(),
+            'point_anomalies': {},
+            'subsequence_anomalies': {},
+            'summary': {}
+        }
+        
+        # 1. Point Anomaly Detection
+        point_result = self.detect_station(station_id)
+        result['point_anomalies'] = point_result.get('anomalies', {})
+        result['has_point_anomaly'] = point_result.get('has_anomaly', False)
+        
+        total_point = sum(
+            info.get('count', 0) 
+            for info in result['point_anomalies'].values()
+        )
+        
+        # 2. Subsequence Anomaly Detection
+        if include_subsequence and len(df) >= 20:
+            subseq_result = self.detect_subsequence_anomalies(
+                station_id, 
+                window=subsequence_window
+            )
+            result['subsequence_anomalies'] = subseq_result.get('subsequence_anomalies', {})
+            result['has_subsequence_anomaly'] = subseq_result.get('has_subsequence_anomaly', False)
+        else:
+            result['has_subsequence_anomaly'] = False
+        
+        total_subseq = sum(
+            info.get('num_events', 0) 
+            for info in result['subsequence_anomalies'].values()
+        )
+        
+        # 3. Summary
+        result['summary'] = {
+            'total_point_anomalies': total_point,
+            'total_subsequence_events': total_subseq,
+            'variables_with_point_anomalies': list(result['point_anomalies'].keys()),
+            'variables_with_subsequence_anomalies': [
+                k for k, v in result['subsequence_anomalies'].items() 
+                if v.get('has_anomaly', False)
+            ],
+            'overall_status': self._determine_status(total_point, total_subseq)
+        }
+        
+        return result
+    
+    def _determine_status(self, point_count: int, subseq_count: int) -> str:
+        """Determine overall status based on anomaly counts."""
+        if point_count == 0 and subseq_count == 0:
+            return 'normal'
+        elif point_count > 5 or subseq_count > 3:
+            return 'critical'
+        elif point_count > 2 or subseq_count > 1:
+            return 'warning'
+        else:
+            return 'attention'
+    
+    def analyze_all_stations(self, include_subsequence: bool = True) -> List[Dict]:
+        """Run comprehensive analysis on all stations."""
+        stations = self.loader.get_all_stations()
+        results = []
+        
+        for _, row in stations.iterrows():
+            result = self.comprehensive_analysis(
+                row['station_id'], 
+                include_subsequence=include_subsequence
+            )
+            results.append(result)
+        
+        return results
+
     def close(self):
         self.loader.close()
 
 class ReportGenerator:
+    @staticmethod
+    def generate_comprehensive_report(results: List[Dict], window_info: str) -> str:
+        """
+        Generate comprehensive report including both point and subsequence anomalies.
+        """
+        lines = [
+            "=" * 80,
+            "📊 COMPREHENSIVE ANOMALY ANALYSIS REPORT",
+            "=" * 80,
+            f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"Analysis Window: {window_info}",
+            "-" * 80
+        ]
+        
+        # Summary statistics
+        total_stations = len(results)
+        stations_with_point = sum(1 for r in results if r.get('has_point_anomaly'))
+        stations_with_subseq = sum(1 for r in results if r.get('has_subsequence_anomaly'))
+        
+        lines.append(f"\n📈 SUMMARY")
+        lines.append(f"   Total Stations Analyzed: {total_stations}")
+        lines.append(f"   Stations with Point Anomalies: {stations_with_point}")
+        lines.append(f"   Stations with Subsequence Anomalies: {stations_with_subseq}")
+        lines.append("-" * 80)
+        
+        # Detailed results for each station
+        for r in results:
+            if not r.get('has_point_anomaly') and not r.get('has_subsequence_anomaly'):
+                continue
+            
+            summary = r.get('summary', {})
+            status_icon = {'normal': '✅', 'attention': '⚠️', 'warning': '🟡', 'critical': '🔴'}.get(
+                summary.get('overall_status', 'normal'), '❓'
+            )
+            
+            lines.append(f"\n{status_icon} Station: {r['station_id']}")
+            lines.append(f"   Status: {summary.get('overall_status', 'unknown').upper()}")
+            lines.append(f"   Data Points: {r.get('data_count', 0)}")
+            lines.append(f"   Window: {r.get('window_start', 'N/A')} to {r.get('window_end', 'N/A')}")
+            
+            # Point anomalies
+            if r.get('has_point_anomaly'):
+                lines.append(f"\n   📍 POINT ANOMALIES ({summary.get('total_point_anomalies', 0)} total)")
+                for var, info in r.get('point_anomalies', {}).items():
+                    lines.append(f"      • {info['name']}: {info['count']} anomalies")
+                    for rec in info.get('anomaly_records', [])[:3]:  # Limit to 3
+                        label = rec.get('label', 'Anomaly')
+                        lines.append(f"        - {rec['time']}: {rec['value']:.2f} {info['unit']} → {label}")
+                    if len(info.get('anomaly_records', [])) > 3:
+                        lines.append(f"        ... and {len(info['anomaly_records']) - 3} more")
+            
+            # Subsequence anomalies
+            if r.get('has_subsequence_anomaly'):
+                lines.append(f"\n   📐 SUBSEQUENCE ANOMALIES (Unusual Patterns)")
+                for var, info in r.get('subsequence_anomalies', {}).items():
+                    if not info.get('has_anomaly', False):
+                        continue
+                    
+                    events = info.get('events', [])
+                    lines.append(f"      • {info.get('name', var)}:")
+                    lines.append(f"        Method: Matrix Profile | Window: {info.get('window_length', 'N/A')}")
+                    lines.append(f"        Anomalous Events: {len(events)}")
+                    for e in events[:3]:
+                        severity = e.get('severity', 'medium')
+                        severity_icon = '🔴' if severity == 'high' else '🟡'
+                        lines.append(f"          {severity_icon} {e.get('start_time', 'N/A')} to {e.get('end_time', 'N/A')} ({e.get('duration_hours', 'N/A')}h)")
+            
+            lines.append("")
+        lines.append("=" * 80)
+        lines.append("📝 Legend:")
+        lines.append("   Point Anomaly: Individual data point that deviates from expected values")
+        lines.append("   Subsequence Anomaly: A segment/pattern that is unusual compared to others")
+        lines.append("=" * 80)
+        return "\n".join(lines)
+
+
+
+
     @staticmethod
     def generate_text_report(results, window_info, method):
         lines = ["ANOMALY DETECTION REPORT", f"Date: {datetime.now()}", f"Window: {window_info}", "-"*50]
@@ -594,10 +1060,17 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Short-term anomaly detection (current behavior)
+  # Point anomaly detection only
   python anomaly_detector.py --end "NOW" --window 6 --spatial-verify
   
-  # Long-term sensor health check (NEW)
+  # Comprehensive analysis (point + subsequence anomalies) - RECOMMENDED
+  python anomaly_detector.py --end "NOW" --window 168 --comprehensive
+  python anomaly_detector.py --end "NOW" --window 168 --comprehensive --station dodoni
+  
+  # Subsequence-only detection
+  python anomaly_detector.py --end "NOW" --window 168 --subsequence-only
+  
+  # Long-term sensor health check
   python anomaly_detector.py --health-check --days 30
   python anomaly_detector.py --health-check --days 7 --station dodoni
         """
@@ -608,17 +1081,39 @@ Examples:
     # Mode selection
     parser.add_argument('--health-check', action='store_true', 
                        help='Run long-term health check instead of anomaly detection')
+    parser.add_argument('--comprehensive', action='store_true',
+                       help='Run comprehensive analysis (point + subsequence anomalies)')
+    parser.add_argument('--subsequence-only', action='store_true',
+                       help='Run only subsequence anomaly detection')
     parser.add_argument('--days', type=int, default=30,
                        help='Days to analyze for health check (default: 30)')
     
     # Anomaly detection args
     parser.add_argument('--end', help='End Time (required for anomaly detection)')
     parser.add_argument('--window', type=int, help='Window Hours (required for anomaly detection)')
-    parser.add_argument('--temporal-method', default='3sigma')
+    parser.add_argument('--temporal-method', default='3sigma', 
+                       choices=['3sigma', 'zscore', 'arima', 'isolation_forest'],
+                       help='Point anomaly detection method (default: 3sigma)')
     parser.add_argument('--spatial-verify', action='store_true')
     parser.add_argument('--station', help='Specific station to check')
+    parser.add_argument('--subseq-window', type=int, default=None,
+                       help='Subsequence window length (auto-detect if not specified)')
+    parser.add_argument('--output-json', type=str, default=None,
+                       help='Export results to JSON file')
     
     args = parser.parse_args()
+    
+    # Try to get pg_url from environment if not provided via CLI
+    if not args.pg_url:
+        host = os.environ.get("POSTGRES_TIMESCALE_HOST")
+        port = os.environ.get("POSTGRES_TIMESCALE_PORT", "5432")
+        user = os.environ.get("POSTGRES_USER")
+        pwd = os.environ.get("POSTGRES_PASSWORD")
+        db_name = os.environ.get("POSTGRES_DB", "ds_weather_stream")
+        
+        if host and user and pwd:
+            args.pg_url = f"postgresql://{user}:{pwd}@{host}:{port}/{db_name}"
+            print("📦 Using PostgreSQL URL from environment variables")
     
     # Create data loader
     if args.pg_url:
@@ -670,13 +1165,84 @@ Examples:
             
             # Export to JSON
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_file = f"health_report_{timestamp}.json"
+            output_file = args.output_json or f"health_report_{timestamp}.json"
             with open(output_file, 'w') as f:
                 json.dump(reports, f, indent=2, default=str)
             print(f"✅ Report exported to: {output_file}\n")
             
+        elif args.comprehensive or args.subsequence_only:
+            # Comprehensive analysis mode (point + subsequence)
+            if not args.end or not args.window:
+                parser.error("--end and --window are required for anomaly detection mode")
+            
+            print(f"\n{'#'*80}")
+            if args.comprehensive:
+                print(f"📊 COMPREHENSIVE ANOMALY ANALYSIS")
+                print(f"   Mode: Point Anomalies + Subsequence Anomalies")
+            else:
+                print(f"📐 SUBSEQUENCE ANOMALY DETECTION")
+                print(f"   Mode: Pattern-based detection only")
+            print(f"   Window: Last {args.window} hours")
+            print(f"   Subsequence Window: {'Auto-detect' if not args.subseq_window else args.subseq_window}")
+            print(f"{'#'*80}\n")
+            
+            detector = AnomalyDetector(
+                db_path=args.db, pg_url=args.pg_url,
+                end_time=args.end, window_hours=args.window,
+                temporal_method=args.temporal_method, spatial_verify=args.spatial_verify
+            )
+            
+            if args.subsequence_only:
+                # Subsequence-only mode
+                if args.station:
+                    results = [detector.detect_subsequence_anomalies(
+                        args.station, window=args.subseq_window
+                    )]
+                else:
+                    stations = detector.loader.get_all_stations()
+                    results = [
+                        detector.detect_subsequence_anomalies(
+                            row['station_id'], window=args.subseq_window
+                        ) 
+                        for _, row in stations.iterrows()
+                    ]
+                
+                # Simple output for subsequence-only
+                for r in results:
+                    if r.get('has_subsequence_anomaly'):
+                        print(f"\n🔍 {r['station_id']}: Subsequence anomalies detected")
+                        for var, info in r.get('subsequence_anomalies', {}).items():
+                            if info.get('has_anomaly', False):
+                                events = info.get('events', [])
+                                print(f"   {info.get('name', var)}: {len(events)} event(s)")
+                                for e in events:
+                                    print(f"     - {e.get('start_time', 'N/A')} to {e.get('end_time', 'N/A')} ({e.get('severity', 'medium')})")
+            else:
+                # Full comprehensive analysis
+                if args.station:
+                    results = [detector.comprehensive_analysis(
+                        args.station, 
+                        include_subsequence=True,
+                        subsequence_window=args.subseq_window
+                    )]
+                else:
+                    results = detector.analyze_all_stations(include_subsequence=True)
+                
+                # Print comprehensive report
+                print(ReportGenerator.generate_comprehensive_report(
+                    results, f"Last {args.window}h from {args.end}"
+                ))
+            
+            # Export to JSON if requested
+            if args.output_json:
+                with open(args.output_json, 'w') as f:
+                    json.dump(results, f, indent=2, default=str)
+                print(f"\n✅ Results exported to: {args.output_json}")
+            
+            detector.close()
+            
         else:
-            # Original anomaly detection mode
+            # Original point anomaly detection mode
             if not args.end or not args.window:
                 parser.error("--end and --window are required for anomaly detection mode")
             
@@ -688,6 +1254,14 @@ Examples:
             
             results = [detector.detect_station(args.station)] if args.station else detector.detect_all_stations()
             print(ReportGenerator.generate_text_report(results, f"Last {args.window}h from {args.end}", args.temporal_method))
+            
+            # Export to JSON if requested
+            if args.output_json:
+                with open(args.output_json, 'w') as f:
+                    json.dump(results, f, indent=2, default=str)
+                print(f"\n✅ Results exported to: {args.output_json}")
+            
+            detector.close()
     
     finally:
         loader.close()
@@ -697,16 +1271,30 @@ if __name__ == '__main__':
 
 # Usage Examples:
 # 
-# 1. Short-term anomaly detection (hours):
+# 1. Point anomaly detection (individual outliers):
 #    python anomaly_detector.py --end "NOW" --window 6 --spatial-verify
 #    python anomaly_detector.py --end "2025-11-21 02:00:00" --window 6 --temporal-method arima
 #
-# 2. Long-term sensor health check (days/weeks) - NEW:
+# 2. Comprehensive analysis (point + subsequence anomalies) - RECOMMENDED for 7-day context:
+#    python anomaly_detector.py --end "NOW" --window 168 --comprehensive
+#    python anomaly_detector.py --end "NOW" --window 168 --comprehensive --station dodoni
+#    python anomaly_detector.py --end "NOW" --window 168 --comprehensive --output-json results.json
+#
+# 3. Subsequence-only detection (pattern anomalies):
+#    python anomaly_detector.py --end "NOW" --window 168 --subsequence-only
+#    python anomaly_detector.py --end "NOW" --window 168 --subsequence-only --subseq-window 24
+#
+# 4. Long-term sensor health check (days/weeks):
 #    python anomaly_detector.py --health-check --days 30
 #    python anomaly_detector.py --health-check --days 7 --station dodoni
 #
-# 3. Data collection:
+# 5. Data collection:
 #    python streaming_collector_sqlite.py --continuous
 #
-# 4. With TimescaleDB:
-#    python anomaly_detector.py --pg-url "postgresql://user:pass@localhost:5432/weather" --end "NOW" --window 6
+# 6. With TimescaleDB:
+#    python anomaly_detector.py --pg-url "postgresql://user:pass@localhost:5432/weather" --end "NOW" --window 168 --comprehensive
+#
+# Notes:
+# - For subsequence detection, use larger windows (e.g., 168 hours = 7 days) for better context
+# - Subsequence detection uses Matrix Profile algorithm (requires: pip install stumpy)
+# - Auto window detection uses autocorrelation to find optimal pattern length

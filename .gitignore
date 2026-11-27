@@ -1,12 +1,20 @@
-# 忽略文件
+# Local data and outputs
 ignore/
 *.db
 *.log
-*.pyc
-__pycache__/
-.DS_Store
-*.json
 *.csv
-!README.md
-
+*.json
+!docs/**/*.json
+anomaly_map.html
 pgdata/
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Documentation build output
+site/
+
+.DS_Store
